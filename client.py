@@ -29,6 +29,7 @@ import customtkinter as ctk
 
 from PIL import Image, ImageTk
 
+import audio
 import autostart
 import filetransfer
 import passwords
@@ -237,6 +238,8 @@ class ClientApp:
         self.share_clipboard = True
         self.show_remote_cursor = True
         self.follow_cursor_shape = True
+        self.play_audio = True
+        self.player = audio.Player()
         self.local_shape = None
         self.menubar = None
         self.pending_drop = None      # (pfade, namen) bis der Host das Ziel bestätigt
@@ -390,6 +393,7 @@ class ClientApp:
         self.session_ui = False
         self.running = False
         self._close_channel()
+        self.player.stop()
         for child in self.root.winfo_children():
             child.destroy()
 
@@ -469,12 +473,16 @@ class ClientApp:
         self.cmd_as_ctrl = self.cmd_var.get()
         self.share_clipboard = self.clip_var.get()
         self.show_remote_cursor = self.cursor_var.get()
-        self.follow_cursor_shape = bool(load_settings().get("follow_cursor_shape", True))
+        saved = load_settings()
+        self.follow_cursor_shape = bool(saved.get("follow_cursor_shape", True))
+        self.play_audio = bool(saved.get("play_audio", True))
         # Einstellungen sofort merken, nicht erst nach erfolgreicher Verbindung
         save_settings({"host": host, "port": port, "user": user,
                        "remember_password": remember, "cmd_as_ctrl": self.cmd_as_ctrl,
                        "share_clipboard": self.share_clipboard,
-                       "show_remote_cursor": self.show_remote_cursor})
+                       "show_remote_cursor": self.show_remote_cursor,
+                       "follow_cursor_shape": self.follow_cursor_shape,
+                       "play_audio": self.play_audio})
 
         self.connect_btn.configure(state="disabled", text="Verbinde …")
         self._connect_result = None
@@ -557,12 +565,31 @@ class ClientApp:
             channel, filetransfer.downloads_dir(),
             lambda kind, data: self.ui_events.put(("recv", kind, data)))
         threading.Thread(target=self._receive_loop, args=(channel,), daemon=True).start()
+        self._sync_audio(channel)
+
+    def _sync_audio(self, channel=None):
+        """Wiedergabe starten/stoppen und dem Host sagen, ob er Ton senden soll."""
+        channel = channel or self.channel
+        on = self.play_audio
+        if on and not self.player.start():
+            on = False
+            self.notice_incoming = f"Ton kann hier nicht abgespielt werden: {self.player.error}"
+        elif not on:
+            self.player.stop()
+        if channel is not None:
+            try:
+                channel.send(proto.MSG_AUDIO_CTRL, json.dumps({"on": on}).encode("utf-8"))
+            except OSError:
+                pass
 
     def _receive_loop(self, channel):
         """Eigener Thread: Bilder empfangen und dekodieren."""
         try:
             while self.running and channel is self.channel:
                 msg_type, payload = channel.recv()
+                if msg_type == proto.MSG_AUDIO:
+                    self.player.feed(payload)
+                    continue
                 if msg_type == proto.MSG_CLIPBOARD:
                     self.clip_incoming = payload.decode("utf-8", errors="replace")
                     continue
@@ -845,6 +872,7 @@ class ClientApp:
         self.running = False
         self._close_channel()
         self.channel = None
+        self.player.stop()
         self._hide_overlay()
         if self.notice_banner is not None:
             self.notice_banner.hide()
@@ -874,13 +902,15 @@ class ClientApp:
             "follow_cursor_shape": tk.BooleanVar(value=self.follow_cursor_shape),
             "share_clipboard": tk.BooleanVar(value=self.share_clipboard),
             "cmd_as_ctrl": tk.BooleanVar(value=self.cmd_as_ctrl),
+            "play_audio": tk.BooleanVar(value=self.play_audio),
         }
         bar = tk.Menu(self.root)
         menu = tk.Menu(bar, tearoff=0)
         labels = [("show_remote_cursor", "Mauszeiger des anderen Rechners anzeigen"),
                   ("follow_cursor_shape", "Zeigerform übernehmen (z. B. beim Größe ändern)"),
                   ("share_clipboard", "Zwischenablage teilen"),
-                  ("cmd_as_ctrl", "Cmd-/Windows-Taste als Strg senden")]
+                  ("cmd_as_ctrl", "Cmd-/Windows-Taste als Strg senden"),
+                  ("play_audio", "Ton des anderen Rechners abspielen")]
         for key, text in labels:
             menu.add_checkbutton(label=text, variable=self.menu_vars[key],
                                  command=lambda k=key: self._on_setting_changed(k))
@@ -911,6 +941,8 @@ class ClientApp:
             self.local_shape = None
             shape = self.remote_pos[3] if self.remote_pos else "arrow"
             self._apply_local_cursor(shape)
+        elif key == "play_audio":
+            self._sync_audio()
         settings = load_settings()
         settings[key] = value
         save_settings(settings)
@@ -1154,6 +1186,7 @@ class ClientApp:
         self.session_ui = False
         self.running = False
         self._close_channel()
+        self.player.stop()
         self.root.destroy()
 
 

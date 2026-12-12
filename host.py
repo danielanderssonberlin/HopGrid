@@ -34,6 +34,7 @@ from pynput.keyboard import Key, KeyCode  # noqa: E402
 from pynput.mouse import Button  # noqa: E402
 from pynput.mouse import Controller as MouseController  # noqa: E402
 
+import audio  # noqa: E402
 import autostart  # noqa: E402
 import filetransfer  # noqa: E402
 import hostplatform  # noqa: E402
@@ -641,6 +642,8 @@ def control_problem(state):
                             "„Als Administrator ausführen“ starten.")
         except Exception:
             pass
+    if state.get("audio_problem"):
+        return state["audio_problem"]
     if state.get("capture_failed"):
         return ("Der Bildschirm des Hosts ist gerade nicht lesbar (Sperrbildschirm oder "
                 "Sicherheitsabfrage). Die Verbindung bleibt bestehen.")
@@ -690,8 +693,15 @@ def watch_cursor_and_control(channel, stop, monitor, state):
 
 def run_session(channel, ip, args, monitor):
     stop = threading.Event()
-    state = {"capture_failed": False}
+    state = {"capture_failed": False, "audio_problem": ""}
     executor = InputExecutor(monitor)
+
+    def on_audio_problem(text):
+        if text:
+            log(f"[!] {text}")
+        state["audio_problem"] = text
+
+    sound = audio.HostAudio(lambda pcm: channel.send(proto.MSG_AUDIO, pcm), on_audio_problem)
     sender = threading.Thread(target=stream_frames, args=(channel, stop, args, state),
                               daemon=True)
     sender.start()
@@ -755,6 +765,16 @@ def run_session(channel, ip, args, monitor):
             if msg_type == proto.MSG_FILES_REQUEST:
                 threading.Thread(target=send_offered, daemon=True).start()
                 continue
+            if msg_type == proto.MSG_AUDIO_CTRL:
+                try:
+                    on = bool(json.loads(payload).get("on"))
+                except (ValueError, AttributeError):
+                    continue
+                if not on:
+                    state["audio_problem"] = ""
+                # Start kann bis zu Sekunden dauern (macOS fragt Inhalte ab): nicht hier blockieren
+                threading.Thread(target=sound.set_enabled, args=(on,), daemon=True).start()
+                continue
             if msg_type == proto.MSG_DROP_QUERY:
                 threading.Thread(target=resolve_drop, args=(payload,), daemon=True).start()
                 continue
@@ -780,6 +800,7 @@ def run_session(channel, ip, args, monitor):
                 log(f"[!] Eingabe von {ip} nicht ausführbar ({exc}), ignoriert")
     finally:
         stop.set()
+        sound.stop()
         executor.release_all()
         sender.join(timeout=3)
 

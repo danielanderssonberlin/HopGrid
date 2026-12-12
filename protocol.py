@@ -71,6 +71,8 @@ MSG_FILES_OFFER = 21    # Host -> Client: JSON {names, count, bytes} – Dateien
 MSG_FILES_REQUEST = 22  # Client -> Host: angebotene Dateien jetzt senden
 MSG_DROP_QUERY = 23     # Client -> Host: JSON {x, y} – wohin würden abgelegte Dateien kommen?
 MSG_DROP_TARGET = 24    # Host -> Client: JSON {ok, label, reason} – Ordner unter dem Zeiger
+MSG_AUDIO = 25          # Host -> Client: PCM 48 kHz Stereo int16 (Details in audio.py)
+MSG_AUDIO_CTRL = 26     # Client -> Host: JSON {on} – Ton ein-/ausschalten
 
 SECURE_HEADER = struct.Struct("!I")
 GCM_TAG_SIZE = 16

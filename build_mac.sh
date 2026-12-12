@@ -18,11 +18,14 @@ if [ ! -d .venv ]; then
 fi
 .venv/bin/pip install -q --upgrade pip
 .venv/bin/pip install -q -r requirements.txt pyinstaller
+.venv/bin/python tools/set_version.py
 
 .venv/bin/pyinstaller --noconfirm --clean --windowed --icon assets/icon.icns \
   --name HopGrid --osx-bundle-identifier com.kenomedia.hopgrid \
   --hidden-import host --hidden-import client --hidden-import keyring.backends.macOS \
   --hidden-import Foundation --hidden-import ApplicationServices --hidden-import pyperclip \
+  --hidden-import audio --hidden-import updater --hidden-import ScreenCaptureKit \
+  --hidden-import CoreMedia --collect-all sounddevice \
   --collect-data customtkinter --collect-all tkinterdnd2 --hidden-import AppKit \
   --add-data assets/icon.png:assets \
   --hidden-import pynput.keyboard._darwin --hidden-import pynput.mouse._darwin \

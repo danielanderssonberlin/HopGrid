@@ -26,6 +26,8 @@ jobs:
           python-version: "3.12"
       - name: Build
         shell: cmd
+        env:
+          HOPGRID_VERSION: ${{ github.ref_name }}
         run: build_windows.bat
       - uses: actions/upload-artifact@v4
         with:

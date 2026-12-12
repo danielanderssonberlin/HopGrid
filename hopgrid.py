@@ -14,13 +14,20 @@ Start:
 """
 
 import argparse
+import os
+import queue
 import sys
+import threading
+import tkinter as tk
+import webbrowser
 
 import customtkinter as ctk
 
 import autostart
 import protocol as proto
 import ui
+import updater
+from version import VERSION
 from dpi import enable_dpi_awareness
 
 
@@ -68,6 +75,71 @@ class App:
             self.open_client(with_back=False)
         else:
             self.open_start()
+        updater.cleanup_old()
+        self.update_dismissed = None   # Version, bei der "Später" gewählt wurde
+        self.update_dialog = None
+        self.root.after(4000, self.check_updates)
+
+    # ----------------------------- Updates -----------------------------
+    def check_updates(self):
+        """Fragt GitHub im Hintergrund nach einem neuen Release, danach alle 6 Stunden."""
+        result = queue.Queue()
+        threading.Thread(target=lambda: result.put(updater.check()), daemon=True).start()
+        self._wait_for(result, self._offer_update)
+        self.root.after(updater.CHECK_INTERVAL_MS, self.check_updates)
+
+    def _wait_for(self, result, then):
+        try:
+            value = result.get_nowait()
+        except queue.Empty:
+            self.root.after(300, lambda: self._wait_for(result, then))
+            return
+        then(value)
+
+    def _busy(self):
+        """Läuft gerade eine Verbindung? Dann nicht stören und nicht neu starten."""
+        if getattr(self.screen, "session_ui", False):
+            return True
+        host = sys.modules.get("host")
+        if host is not None:
+            with host._active_lock:
+                return bool(host._active_conns)
+        return False
+
+    def _offer_update(self, update):
+        if update is None or self.update_dialog is not None:
+            return
+        if self._busy():
+            self.root.after(10 * 60 * 1000, lambda: self._offer_update(update))
+            return
+        hidden = self.root.state() == "withdrawn"
+        if hidden and update.can_install:
+            # Freigabe läuft unsichtbar im Hintergrund: still aktualisieren und weitermachen
+            self.update_dialog = UpdateDialog(
+                self.root, update, self._restart_into, silent=True,
+                on_close=lambda: setattr(self, "update_dialog", None))
+            return
+        if update.version == self.update_dismissed:
+            return
+        self.update_dialog = UpdateDialog(self.root, update, self._restart_into,
+                                          on_close=lambda: self._dialog_closed(update))
+
+    def _dialog_closed(self, update):
+        self.update_dialog = None
+        self.update_dismissed = update.version
+
+    def _restart_into(self, path):
+        """Neue Version starten und diese beenden (Freigabe sauber stoppen, Port frei)."""
+        screen = self.screen
+        try:
+            if getattr(screen, "server", None) is not None:
+                screen.stop()
+            if getattr(screen, "tray", None) is not None:
+                screen.tray.stop()
+        except Exception:
+            pass
+        updater.restart(path)
+        os._exit(0)
 
     def _clear(self):
         if self.screen is not None and hasattr(self.screen, "destroy"):
@@ -102,6 +174,108 @@ class App:
                                        on_back=self.open_start if with_back else None)
 
 
+class UpdateDialog:
+    """Fragt nach dem Update, lädt es mit Fortschritt und startet neu.
+    silent=True: ohne Fenster installieren (Freigabe im Hintergrund)."""
+
+    def __init__(self, root, update, on_installed, on_close=None, silent=False):
+        self.root = root
+        self.update = update
+        self.on_installed = on_installed
+        self.on_close = on_close
+        self.events = queue.Queue()
+        self.top = None
+        if silent:
+            self._start_install()
+            return
+        self.top = top = ctk.CTkToplevel(root)
+        top.title("HopGrid – Update")
+        top.configure(fg_color=ui.BG)
+        top.resizable(False, False)
+        top.transient(root)
+        box = ctk.CTkFrame(top, fg_color="transparent")
+        box.pack(padx=ui.S4, pady=ui.S4)
+        ui.label(box, f"HopGrid {update.version} ist da", "h2").pack(anchor="w")
+        ui.label(box, f"Installiert ist Version {VERSION}.", "body", ui.MUTED
+                 ).pack(anchor="w", pady=(ui.S1, ui.S3))
+        self.status = ui.label(box, "", "small", ui.MUTED, justify="left", wraplength=360)
+        self.progress = ctk.CTkProgressBar(box, height=6, corner_radius=3,
+                                           progress_color=ui.PRIMARY)
+        self.progress.set(0)
+        if update.can_install:
+            self.main_btn = ui.primary_button(box, "Jetzt aktualisieren", self._start_install)
+        else:
+            self.main_btn = ui.primary_button(box, "Download-Seite öffnen", self._open_page)
+            self.status.configure(text="Automatisch aktualisieren geht nur in der installierten "
+                                       "App. Die neue Version gibt es auf GitHub.")
+            self.status.pack(anchor="w", pady=(0, ui.S2))
+        self.main_btn.pack(fill="x")
+        self.later_btn = ui.secondary_button(box, "Später", self.close)
+        self.later_btn.pack(fill="x", pady=(ui.S2, 0))
+        self.box = box
+        top.protocol("WM_DELETE_WINDOW", self.close)
+        top.bind("<Escape>", lambda _e: self.close())
+        top.after(50, top.lift)
+
+    def _open_page(self):
+        webbrowser.open(updater.RELEASES_PAGE)
+        self.close()
+
+    def close(self):
+        if self.top is not None:
+            try:
+                self.top.destroy()
+            except tk.TclError:
+                pass
+        if self.on_close:
+            self.on_close()
+
+    def _start_install(self):
+        if self.top is not None:
+            self.main_btn.configure(state="disabled", text="Lade herunter …")
+            self.later_btn.configure(state="disabled")
+            self.progress.pack(fill="x", pady=(ui.S3, 0), before=self.main_btn)
+            self.status.pack(anchor="w", pady=(ui.S1, ui.S2), before=self.main_btn)
+
+        def work():
+            try:
+                path = updater.install(self.update,
+                                       lambda f: self.events.put(("progress", f)))
+                self.events.put(("done", path))
+            except Exception as exc:
+                self.events.put(("error", str(exc)))
+        threading.Thread(target=work, daemon=True).start()
+        self._poll()
+
+    def _poll(self):
+        while True:
+            try:
+                kind, value = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "progress" and self.top is not None:
+                self.progress.set(value)
+                self.status.configure(text=f"{int(value * 100)} %")
+            elif kind == "done":
+                if self.top is not None:
+                    self.status.configure(text="Fertig – HopGrid startet neu …")
+                self.root.after(400, lambda: self.on_installed(value))
+                return
+            elif kind == "error":
+                if self.top is None:
+                    print(f"[!] Update fehlgeschlagen: {value}", file=sys.stderr)
+                    if self.on_close:
+                        self.on_close()
+                    return
+                self.progress.pack_forget()
+                self.status.configure(text=f"Update fehlgeschlagen: {value}", text_color=ui.DANGER)
+                self.main_btn.configure(state="normal", text="Download-Seite öffnen",
+                                        command=self._open_page)
+                self.later_btn.configure(state="normal", text="Schließen")
+                return
+        self.root.after(100, self._poll)
+
+
 class StartScreen:
     def __init__(self, root, on_host, on_client):
         self.frame = ctk.CTkFrame(root, fg_color=ui.BG)
@@ -119,6 +293,7 @@ class StartScreen:
                                     on_client).pack(fill="x")
         host_card.make_focusable()
         client_card.make_focusable()
+        ui.label(body, f"Version {VERSION}", "small", ui.MUTED).pack(anchor="e", pady=(ui.S2, 0))
 
     def destroy(self):
         self.frame.destroy()
